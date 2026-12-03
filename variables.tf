@@ -285,11 +285,11 @@ variable "firewall_talos_api_source" {
 variable "firewall_bare_metal_ssh_source" {
   type        = list(string)
   default     = null
-  description = "Source networks that have SSH access to bare metal servers while they are installed in rescue mode. If null, the Talos API sources are used. Must include the machine that runs the installation."
+  description = "IPv4 source networks that have SSH access to bare metal servers while they are installed in rescue mode. If null, the Talos API sources are used. Must include the machine that runs the installation. IPv6 entries are not used: the Robot firewall cannot filter IPv6 sources."
 
   validation {
-    condition     = var.firewall_bare_metal_ssh_source == null || length(compact(coalesce(var.firewall_bare_metal_ssh_source, []))) > 0
-    error_message = "firewall_bare_metal_ssh_source must contain at least one source network when set."
+    condition     = var.firewall_bare_metal_ssh_source == null || length([for source in compact(coalesce(var.firewall_bare_metal_ssh_source, [])) : source if !strcontains(source, ":")]) > 0
+    error_message = "firewall_bare_metal_ssh_source must contain at least one IPv4 source network when set. The Robot firewall cannot filter IPv6 sources, so an IPv6-only list would open SSH to all of IPv6."
   }
 }
 
