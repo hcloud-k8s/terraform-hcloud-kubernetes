@@ -207,6 +207,51 @@ tofu init -upgrade
 tofu apply
 ```
 
+<!-- Provider Configuration -->
+### 🧩 Provider Configuration
+
+The module no longer declares provider configurations itself. Terraform does not
+allow a module call that declares its own providers to accept overridden
+configurations, and internal provider configurations make the module
+incompatible with `count` / `for_each` — so this responsibility moves to you.
+
+Add root-level providers once per stack, then pass them to the module:
+
+```hcl
+provider "hcloud" {
+  token = var.hcloud_token
+}
+
+provider "helm" {
+  kubernetes = {
+    config_path = "kubeconfig" # module-generated kubeconfig (cluster_kubeconfig_path)
+  }
+}
+
+module "kubernetes" {
+  source = "hcloud-k8s/terraform-hcloud-kubernetes/hetzner"
+
+  # ...
+  providers = { hcloud = hcloud, helm = helm }
+}
+```
+
+This unlocks multi-cluster loops that were previously impossible:
+
+```hcl
+module "kubernetes" {
+  source   = "hcloud-k8s/terraform-hcloud-kubernetes/hetzner"
+  for_each = var.clusters # e.g. { prod = {...}, staging = {...} }
+
+  # per-instance token, name, network, ...
+  providers = { hcloud = hcloud, helm = helm }
+}
+```
+
+> [!IMPORTANT]
+> **Breaking change:** stacks that relied on the internal providers must add the
+> root-level configurations above (or keep a previous major version).
+
 <!-- Cluster Access -->
 ### 🔑 Cluster Access
 
