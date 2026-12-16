@@ -387,6 +387,12 @@ servers = [
 
 `preserve_other_disks` defaults to `false`. Set it to `true` on an individual server to preserve eligible disks that are not used for the Talos installation or RAID.
 
+To reinstall a server, replace its install resource, for example `tofu apply -replace='module.kubernetes.terraform_data.bare_metal_server["<cluster>-<pool>-<number>"]'`. The module then also rewrites its Robot firewall and applies the Talos configuration again. Before the rescue boot it resets and reboots the old node through the Talos API. If the node cannot be reached, for example because it no longer boots, that step fails after the provider's timeout and the apply stops before Robot is touched. Remove the node's configuration from the state first:
+
+```sh
+tofu state rm 'module.kubernetes.talos_machine_configuration_apply.bare_metal["<cluster>-<pool>-<number>"]'
+```
+
 > ⚠️ **Warning:** Installing Talos is destructive. By default, every eligible disk is wiped to prevent the server from booting a previous installation, and all data on those disks is lost. Preserved disks can still contain bootable installations, so the firmware might boot from them. RAID configuration is used only during initial provisioning; changing it does not reprovision existing servers.
 
 </details>
