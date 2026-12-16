@@ -148,9 +148,9 @@ resource "hcloud_server" "worker" {
 
 # All bare metal servers with one request for the list of servers: Robot allows 200 requests per hour
 # for /server and /server/<number>, and this lookup runs in every plan. The gateways and masks are only
-# in /ip/<address>, one request per server, for which Robot allows 5000 per hour. Whether a server
-# supports rescue mode and reset is not in the list: terraform_data.bare_metal_server asks for it
-# before it installs a server.
+# in /ip/<address>, one request per server, for which Robot allows 5000 per hour. Which servers can be
+# reset is one more list (/reset, 500 per hour). Rescue support is in no list: only the install asks
+# for it (terraform_data.bare_metal_server).
 data "external" "bare_metal_servers" {
   count = local.bare_metal_enabled ? 1 : 0
 
@@ -166,8 +166,9 @@ data "external" "bare_metal_servers" {
 
       response_file=$(mktemp)
       servers_file=$(mktemp)
+      resets_file=$(mktemp)
       result_file=$(mktemp)
-      cleanup() { rm -f "$response_file" "$servers_file" "$result_file"; }
+      cleanup() { rm -f "$response_file" "$servers_file" "$resets_file" "$result_file"; }
       trap 'cleanup' EXIT
       trap 'exit 1' HUP INT TERM QUIT PIPE
 
@@ -187,6 +188,8 @@ data "external" "bare_metal_servers" {
 
       robot_get /server 'listing the servers'
       cp "$response_file" "$servers_file"
+      robot_get /reset 'listing the reset options of the servers'
+      cp "$response_file" "$resets_file"
       printf '{}' > "$result_file"
 
       for server_number in $server_numbers; do
@@ -212,12 +215,13 @@ data "external" "bare_metal_servers" {
         fi
 
         # The values of the result have to be strings: the facts of a server are JSON in a string.
-        result=$(jq -c --arg number "$server_number" --argjson server "$server" --slurpfile ip "$response_file" '
+        result=$(jq -c --arg number "$server_number" --argjson server "$server" --slurpfile ip "$response_file" --slurpfile resets "$resets_file" '
           . + {($number): ({
             server_ipv4: $server.server_ip,
             server_ipv4_gateway: $ip[0].ip.gateway,
             server_ipv4_mask: ($ip[0].ip.mask | tostring),
-            server_ipv6_net: ($server.server_ipv6_net // "")
+            server_ipv6_net: ($server.server_ipv6_net // ""),
+            reset_supported: ($resets[0] | any(.reset | (.server_number | tostring) == $number and (.type | index("hw") != null)))
           } | tojson)}' "$result_file")
         printf '%s' "$result" > "$result_file"
       done
@@ -298,6 +302,12 @@ resource "terraform_data" "bare_metal_server" {
   for_each = local.bare_metal_enabled ? local.bare_metal_servers : {}
 
   lifecycle {
+    # In the plan, so that a server that cannot be reset is refused before anything is applied.
+    precondition {
+      condition     = local.bare_metal_server_public_network[each.key].reset_supported
+      error_message = "Bare metal server ${each.value.number} does not support a hardware reset."
+    }
+
     precondition {
       condition     = local.bare_metal_initialization_ssh_hosts[each.key] != ""
       error_message = "Bare metal initialization SSH host could not be determined for server ${each.value.number}."
@@ -314,18 +324,46 @@ resource "terraform_data" "bare_metal_server" {
     command = <<-EOT
       set -eu
 
-      # Before anything is changed on the server: Robot still has it with the address this install
-      # goes to, and it supports rescue mode and reset.
+      # Robot still has the server with the address this install goes to, and it supports rescue mode
+      # and reset. Nothing has been changed on the server at this point. A reached rate limit or a
+      # network error should not fail the apply here, hence the retries below.
       response_file=$(mktemp)
-      trap 'rm -f "$response_file"' EXIT
+      cleanup() { rm -f "$response_file"; }
+      trap 'cleanup' EXIT
+      trap 'exit 1' HUP INT TERM QUIT PIPE
 
       # Robot's error code of a refused request. Only the code: the response of a rescue request has
       # the rescue password.
       robot_error() { jq -r '.error.code // empty | " \(.)"' "$response_file" 2>/dev/null || true; }
 
-      status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
-        -u "$ROBOT_USER:$ROBOT_PASSWORD" \
-        "${var.hcloud_robot_api_url}/server/${each.value.number}" || true)
+      # robot <curl arguments...>: prints the HTTP status; the body is in $response_file. Waits 10 min
+      # when the rate limit is reached (at most 7 times, the limits count over an hour).
+      robot() {
+        for limited in $(seq 0 7); do
+          code=$(curl -sS -o "$response_file" -w '%%{http_code}' -u "$ROBOT_USER:$ROBOT_PASSWORD" "$@" || true)
+          if [ "$limited" = 7 ] || [ "$code" != 403 ] || ! grep -q RATE_LIMIT_EXCEEDED "$response_file"; then
+            break
+          fi
+          printf 'Robot rate limit reached for bare metal server %s, waiting 10 minutes (%s/7)\n' "${each.value.number}" "$((limited + 1))" >&2
+          sleep 600
+        done
+        printf '%s' "$code"
+      }
+
+      # Only this request, which changes nothing, is also repeated after a network or server error.
+      for attempt in $(seq 1 10); do
+        status=$(robot "${var.hcloud_robot_api_url}/server/${each.value.number}")
+
+        case "$status" in
+          000|5??)
+            printf 'Robot API status %s while checking bare metal server %s (%s/10)\n' "$status" "${each.value.number}" "$attempt" >&2
+            [ "$attempt" = 10 ] || sleep 30
+            ;;
+          *)
+            break
+            ;;
+        esac
+      done
 
       if [ "$status" != 200 ]; then
         printf 'Unexpected Robot API status while checking bare metal server %s before its install: %s%s\n' "${each.value.number}" "$status" "$(robot_error)" >&2
@@ -344,11 +382,10 @@ resource "terraform_data" "bare_metal_server" {
 
       printf 'Enabling rescue mode for bare metal server %s\n' "${each.value.number}"
 
-      status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
-        -u "$ROBOT_USER:$ROBOT_PASSWORD" \
+      status=$(robot \
         --data-urlencode "os=linux" \
         --data-urlencode "authorized_key[]=${tls_private_key.ssh_key.public_key_fingerprint_md5}" \
-        "${var.hcloud_robot_api_url}/boot/${each.value.number}/rescue" || true)
+        "${var.hcloud_robot_api_url}/boot/${each.value.number}/rescue")
 
       case "$status" in
         200|201)
@@ -361,10 +398,9 @@ resource "terraform_data" "bare_metal_server" {
 
       printf 'Resetting bare metal server %s to boot into rescue mode\n' "${each.value.number}"
 
-      status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
-        -u "$ROBOT_USER:$ROBOT_PASSWORD" \
+      status=$(robot \
         --data-urlencode "type=hw" \
-        "${var.hcloud_robot_api_url}/reset/${each.value.number}" || true)
+        "${var.hcloud_robot_api_url}/reset/${each.value.number}")
 
       case "$status" in
         200|201)
