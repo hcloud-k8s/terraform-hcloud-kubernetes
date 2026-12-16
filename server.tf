@@ -179,8 +179,8 @@ data "external" "bare_metal_servers" {
           "$robot_api_url$1" || true)
 
         if [ "$status" != 200 ]; then
-          error=$(jq -r '.error | "\(.code): \(.message)" + (if .max_request then " (\(.max_request) requests per \(.interval) s)" else "" end)' "$response_file" 2>/dev/null || true)
-          printf 'Unexpected Robot API status while %s: %s %s\n' "$2" "$status" "$error" >&2
+          error=$(jq -r '.error // empty | " \(.code): \(.message)" + (if .max_request then " (\(.max_request) requests per \(.interval) s)" else "" end)' "$response_file" 2>/dev/null || true)
+          printf 'Unexpected Robot API status while %s: %s%s\n' "$2" "$status" "$error" >&2
           exit 1
         fi
       }
@@ -319,12 +319,16 @@ resource "terraform_data" "bare_metal_server" {
       response_file=$(mktemp)
       trap 'rm -f "$response_file"' EXIT
 
+      # Robot's error code of a refused request. Only the code: the response of a rescue request has
+      # the rescue password.
+      robot_error() { jq -r '.error.code // empty | " \(.)"' "$response_file" 2>/dev/null || true; }
+
       status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
         -u "$ROBOT_USER:$ROBOT_PASSWORD" \
         "${var.hcloud_robot_api_url}/server/${each.value.number}" || true)
 
       if [ "$status" != 200 ]; then
-        printf 'Unexpected Robot API status while checking bare metal server %s before its install: %s %s\n' "${each.value.number}" "$status" "$(jq -r '.error.code // ""' "$response_file" 2>/dev/null || true)" >&2
+        printf 'Unexpected Robot API status while checking bare metal server %s before its install: %s%s\n' "${each.value.number}" "$status" "$(robot_error)" >&2
         exit 1
       fi
 
@@ -350,7 +354,7 @@ resource "terraform_data" "bare_metal_server" {
         200|201)
           ;;
         *)
-          printf 'Unexpected Robot API status while enabling rescue mode for server %s: %s %s\n' "${each.value.number}" "$status" "$(jq -r '.error.code // ""' "$response_file" 2>/dev/null || true)" >&2
+          printf 'Unexpected Robot API status while enabling rescue mode for server %s: %s%s\n' "${each.value.number}" "$status" "$(robot_error)" >&2
           exit 1
           ;;
       esac
@@ -366,7 +370,7 @@ resource "terraform_data" "bare_metal_server" {
         200|201)
           ;;
         *)
-          printf 'Unexpected Robot API status while resetting server %s: %s %s\n' "${each.value.number}" "$status" "$(jq -r '.error.code // ""' "$response_file" 2>/dev/null || true)" >&2
+          printf 'Unexpected Robot API status while resetting server %s: %s%s\n' "${each.value.number}" "$status" "$(robot_error)" >&2
           exit 1
           ;;
       esac
