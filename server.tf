@@ -146,8 +146,13 @@ resource "hcloud_server" "worker" {
   }
 }
 
-data "external" "bare_metal_server" {
-  for_each = local.bare_metal_enabled ? local.bare_metal_servers : {}
+# All bare metal servers with one request for the list of servers: Robot allows 200 requests per hour
+# for /server and /server/<number>, and this lookup runs in every plan. The gateways and masks are only
+# in /ip/<address>, one request per server, for which Robot allows 5000 per hour. Whether a server
+# supports rescue mode and reset is not in the list: terraform_data.bare_metal_server asks for it
+# before it installs a server.
+data "external" "bare_metal_servers" {
+  count = local.bare_metal_enabled ? 1 : 0
 
   program = [
     "sh", "-c", <<-EOT
@@ -157,69 +162,67 @@ data "external" "bare_metal_server" {
       robot_api_url=$(printf '%s' "$input" | jq -r '.robot_api_url')
       robot_user=$(printf '%s' "$input" | jq -r '.robot_user')
       robot_password=$(printf '%s' "$input" | jq -r '.robot_password')
-      server_number=$(printf '%s' "$input" | jq -r '.server_number')
+      server_numbers=$(printf '%s' "$input" | jq -r '.server_numbers')
 
       response_file=$(mktemp)
-      cleanup() { rm -f "$response_file"; }
+      servers_file=$(mktemp)
+      result_file=$(mktemp)
+      cleanup() { rm -f "$response_file" "$servers_file" "$result_file"; }
       trap 'cleanup' EXIT
       trap 'exit 1' HUP INT TERM QUIT PIPE
 
-      status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
-        -u "$robot_user:$robot_password" \
-        "$robot_api_url/server/$server_number" || true)
+      # robot_get <path> <what for>: the body is in $response_file. A refused request is reported with
+      # Robot's own error, which names a reached rate limit (403 RATE_LIMIT_EXCEEDED).
+      robot_get() {
+        status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
+          -u "$robot_user:$robot_password" \
+          "$robot_api_url$1" || true)
 
-      case "$status" in
-        200)
-          ;;
-        *)
-          printf 'Unexpected Robot API status while looking up bare metal server %s: %s\n' "$server_number" "$status" >&2
+        if [ "$status" != 200 ]; then
+          error=$(jq -r '.error | "\(.code): \(.message)" + (if .max_request then " (\(.max_request) requests per \(.interval) s)" else "" end)' "$response_file" 2>/dev/null || true)
+          printf 'Unexpected Robot API status while %s: %s %s\n' "$2" "$status" "$error" >&2
           exit 1
-          ;;
-      esac
+        fi
+      }
 
-      server_ipv4=$(jq -r '.server.server_ip // ""' "$response_file")
-      server_ipv6_net=$(jq -r '.server.server_ipv6_net // ""' "$response_file")
-      rescue_supported=$(jq -r '.server.rescue // false' "$response_file")
-      reset_supported=$(jq -r '.server.reset // false' "$response_file")
+      robot_get /server 'listing the servers'
+      cp "$response_file" "$servers_file"
+      printf '{}' > "$result_file"
 
-      if [ -z "$server_ipv4" ]; then
-        printf 'Could not determine public IP for bare metal server %s\n' "$server_number" >&2
-        exit 1
-      fi
+      for server_number in $server_numbers; do
+        server=$(jq -c --arg number "$server_number" 'map(.server | select((.server_number | tostring) == $number)) | .[0] // empty' "$servers_file")
 
-      if [ "$server_ipv6_net" = "null" ]; then
-        server_ipv6_net=""
-      fi
-
-      status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
-        -u "$robot_user:$robot_password" \
-        "$robot_api_url/ip/$server_ipv4" || true)
-
-      case "$status" in
-        200)
-          ;;
-        *)
-          printf 'Unexpected Robot API status while looking up public IP %s for bare metal server %s: %s\n' "$server_ipv4" "$server_number" "$status" >&2
+        if [ -z "$server" ]; then
+          printf 'Bare metal server %s is not in the Robot account\n' "$server_number" >&2
           exit 1
-          ;;
-      esac
+        fi
 
-      server_ipv4_gateway=$(jq -r '.ip.gateway // ""' "$response_file")
-      server_ipv4_mask=$(jq -r '.ip.mask // ""' "$response_file")
+        server_ipv4=$(printf '%s' "$server" | jq -r '.server_ip // ""')
 
-      if [ -z "$server_ipv4_gateway" ] || [ -z "$server_ipv4_mask" ]; then
-        printf 'Could not determine public IP gateway or mask for bare metal server %s\n' "$server_number" >&2
-        exit 1
-      fi
+        if [ -z "$server_ipv4" ]; then
+          printf 'Could not determine public IP for bare metal server %s\n' "$server_number" >&2
+          exit 1
+        fi
 
-      jq -n \
-        --arg server_ipv4 "$server_ipv4" \
-        --arg server_ipv4_gateway "$server_ipv4_gateway" \
-        --arg server_ipv4_mask "$server_ipv4_mask" \
-        --arg server_ipv6_net "$server_ipv6_net" \
-        --arg rescue_supported "$rescue_supported" \
-        --arg reset_supported "$reset_supported" \
-        '{server_ipv4: $server_ipv4, server_ipv4_gateway: $server_ipv4_gateway, server_ipv4_mask: $server_ipv4_mask, server_ipv6_net: $server_ipv6_net, rescue_supported: $rescue_supported, reset_supported: $reset_supported}'
+        robot_get "/ip/$server_ipv4" "looking up public IP $server_ipv4 for bare metal server $server_number"
+
+        if ! jq -e '(.ip.gateway // "") != "" and (.ip.mask // "") != ""' "$response_file" >/dev/null; then
+          printf 'Could not determine public IP gateway or mask for bare metal server %s\n' "$server_number" >&2
+          exit 1
+        fi
+
+        # The values of the result have to be strings: the facts of a server are JSON in a string.
+        result=$(jq -c --arg number "$server_number" --argjson server "$server" --slurpfile ip "$response_file" '
+          . + {($number): ({
+            server_ipv4: $server.server_ip,
+            server_ipv4_gateway: $ip[0].ip.gateway,
+            server_ipv4_mask: ($ip[0].ip.mask | tostring),
+            server_ipv6_net: ($server.server_ipv6_net // "")
+          } | tojson)}' "$result_file")
+        printf '%s' "$result" > "$result_file"
+      done
+
+      cat "$result_file"
     EOT
   ]
 
@@ -227,14 +230,14 @@ data "external" "bare_metal_server" {
     robot_api_url  = var.hcloud_robot_api_url
     robot_user     = var.hcloud_robot_user
     robot_password = var.hcloud_robot_password
-    server_number  = tostring(each.value.number)
+    server_numbers = join(" ", sort([for server in local.bare_metal_servers : tostring(server.number)]))
   }
 }
 
 locals {
   bare_metal_server_public_network = {
-    for server_name in keys(local.bare_metal_servers) :
-    server_name => nonsensitive(data.external.bare_metal_server[server_name].result)
+    for server_name, server in local.bare_metal_servers :
+    server_name => jsondecode(nonsensitive(data.external.bare_metal_servers[0].result[tostring(server.number)]))
   }
 
   bare_metal_initialization_ssh_hosts = {
@@ -296,16 +299,6 @@ resource "terraform_data" "bare_metal_server" {
 
   lifecycle {
     precondition {
-      condition     = local.bare_metal_server_public_network[each.key].rescue_supported == "true"
-      error_message = "Bare metal server ${each.value.number} does not support rescue mode."
-    }
-
-    precondition {
-      condition     = local.bare_metal_server_public_network[each.key].reset_supported == "true"
-      error_message = "Bare metal server ${each.value.number} does not support reset."
-    }
-
-    precondition {
       condition     = local.bare_metal_initialization_ssh_hosts[each.key] != ""
       error_message = "Bare metal initialization SSH host could not be determined for server ${each.value.number}."
     }
@@ -321,9 +314,33 @@ resource "terraform_data" "bare_metal_server" {
     command = <<-EOT
       set -eu
 
+      # Before anything is changed on the server: Robot still has it with the address this install
+      # goes to, and it supports rescue mode and reset.
+      response_file=$(mktemp)
+      trap 'rm -f "$response_file"' EXIT
+
+      status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
+        -u "$ROBOT_USER:$ROBOT_PASSWORD" \
+        "${var.hcloud_robot_api_url}/server/${each.value.number}" || true)
+
+      if [ "$status" != 200 ]; then
+        printf 'Unexpected Robot API status while checking bare metal server %s before its install: %s %s\n' "${each.value.number}" "$status" "$(jq -r '.error.code // ""' "$response_file" 2>/dev/null || true)" >&2
+        exit 1
+      fi
+
+      if ! jq -e --arg ip "${local.bare_metal_server_public_network[each.key].server_ipv4}" '.server.server_ip == $ip' "$response_file" >/dev/null; then
+        printf 'Bare metal server %s does not have the address %s in Robot, not installing it\n' "${each.value.number}" "${local.bare_metal_server_public_network[each.key].server_ipv4}" >&2
+        exit 1
+      fi
+
+      if ! jq -e '.server.rescue == true and .server.reset == true' "$response_file" >/dev/null; then
+        printf 'Bare metal server %s does not support rescue mode and reset, not installing it\n' "${each.value.number}" >&2
+        exit 1
+      fi
+
       printf 'Enabling rescue mode for bare metal server %s\n' "${each.value.number}"
 
-      status=$(curl -sS -o /dev/null -w '%%{http_code}' \
+      status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
         -u "$ROBOT_USER:$ROBOT_PASSWORD" \
         --data-urlencode "os=linux" \
         --data-urlencode "authorized_key[]=${tls_private_key.ssh_key.public_key_fingerprint_md5}" \
@@ -333,14 +350,14 @@ resource "terraform_data" "bare_metal_server" {
         200|201)
           ;;
         *)
-          printf 'Unexpected Robot API status while enabling rescue mode for server %s: %s\n' "${each.value.number}" "$status" >&2
+          printf 'Unexpected Robot API status while enabling rescue mode for server %s: %s %s\n' "${each.value.number}" "$status" "$(jq -r '.error.code // ""' "$response_file" 2>/dev/null || true)" >&2
           exit 1
           ;;
       esac
 
       printf 'Resetting bare metal server %s to boot into rescue mode\n' "${each.value.number}"
 
-      status=$(curl -sS -o /dev/null -w '%%{http_code}' \
+      status=$(curl -sS -o "$response_file" -w '%%{http_code}' \
         -u "$ROBOT_USER:$ROBOT_PASSWORD" \
         --data-urlencode "type=hw" \
         "${var.hcloud_robot_api_url}/reset/${each.value.number}" || true)
@@ -349,7 +366,7 @@ resource "terraform_data" "bare_metal_server" {
         200|201)
           ;;
         *)
-          printf 'Unexpected Robot API status while resetting server %s: %s\n' "${each.value.number}" "$status" >&2
+          printf 'Unexpected Robot API status while resetting server %s: %s %s\n' "${each.value.number}" "$status" "$(jq -r '.error.code // ""' "$response_file" 2>/dev/null || true)" >&2
           exit 1
           ;;
       esac
