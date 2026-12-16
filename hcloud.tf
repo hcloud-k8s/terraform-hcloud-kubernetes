@@ -104,6 +104,8 @@ locals {
         base64encode(var.hcloud_csi_encryption_passphrase) :
         base64encode(random_bytes.hcloud_csi_encryption_key[0].hex)
       )
+      encryption-disable-read-workqueue  = base64encode("true")
+      encryption-disable-write-workqueue = base64encode("true")
     }
   } : null
 

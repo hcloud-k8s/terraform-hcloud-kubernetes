@@ -937,6 +937,8 @@ hcloud_csi_storage_classes = [
   hcloud_csi_encryption_passphrase = "<secret-passphrase>"
   ```
 
+For encrypted volumes, this module disables both dm-crypt read and write workqueues by default using the `encryption-disable-read-workqueue` and `encryption-disable-write-workqueue` keys in `hcloud-csi-secret`. Encryption CPU time for writes is charged to the workload's cgroup and counts toward its CPU limit, if set.
+
 **Storage Class Immutability:**
 StorageClasses created by the Hcloud CSI driver are immutable. To change parameters after creation, you must either edit the StorageClass directly with `kubectl`, or delete it from both Terraform state and Kubernetes, then let this module recreate it.
 
