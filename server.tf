@@ -152,7 +152,8 @@ resource "hcloud_server" "worker" {
 # reset is one more list (/reset, 500 per hour). Rescue support is in no list: only the install asks
 # for it (terraform_data.bare_metal_server).
 data "external" "bare_metal_servers" {
-  count = local.bare_metal_enabled ? 1 : 0
+  # No request without servers: pools may be empty, and Robot answers 404 for an account without servers.
+  count = length(local.bare_metal_servers) > 0 ? 1 : 0
 
   program = [
     "sh", "-c", <<-EOT
