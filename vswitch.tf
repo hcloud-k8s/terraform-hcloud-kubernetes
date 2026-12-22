@@ -165,7 +165,8 @@ data "external" "vswitch" {
           printf '[]' > "$response_file"
           ;;
         *)
-          printf 'Unexpected Robot API status while looking up vSwitch: %s\n' "$status" >&2
+          error=$(jq -r '.error // empty | " \(.code): \(.message)" + (if .max_request then " (\(.max_request) requests per \(.interval) s)" else "" end)' "$response_file" 2>/dev/null || true)
+          printf 'Unexpected Robot API status while looking up vSwitch: %s%s\n' "$status" "$error" >&2
           exit 1
           ;;
       esac
