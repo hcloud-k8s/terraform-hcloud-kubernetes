@@ -436,6 +436,12 @@ resource "talos_machine_configuration_apply" "bare_metal" {
   }
 
   lifecycle {
+    # A reinstalled server boots into maintenance mode and needs its configuration applied again.
+    # Replacing this resource first runs on_destroy: the old node is reset and rebooted through the
+    # Talos API before the rescue boot. A node that cannot be reached blocks that step (up to the
+    # provider's delete timeout); remove this resource from the state before replacing such a server.
+    replace_triggered_by = [terraform_data.bare_metal_server[each.key]]
+
     precondition {
       condition     = each.value.endpoint != ""
       error_message = "Bare metal Talos endpoint could not be determined for ${each.key}."
