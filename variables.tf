@@ -865,7 +865,7 @@ variable "talos_schematic_id" {
 variable "talos_image_extensions" {
   type        = list(string)
   default     = []
-  description = "Specifies Talos image extensions for additional functionality on top of the default Talos Linux capabilities. See: https://github.com/siderolabs/extensions"
+  description = "Specifies Talos image extensions for additional functionality on top of the default Talos Linux capabilities. Use the exact names, e.g. `siderolabs/gvisor`: a name that matches no extension is ignored without an error. See: https://github.com/siderolabs/extensions"
 }
 
 variable "talos_tailscale_enabled" {

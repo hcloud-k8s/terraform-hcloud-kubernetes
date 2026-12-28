@@ -117,7 +117,7 @@ data "talos_image_factory_extensions_versions" "cloud" {
   count = var.talos_schematic_id == null ? 1 : 0
 
   talos_version = var.talos_version
-  filters = {
+  exact_filters = {
     names = local.talos_cloud_image_extensions
   }
 }
@@ -126,7 +126,7 @@ data "talos_image_factory_extensions_versions" "metal" {
   count = local.bare_metal_enabled && length(local.talos_metal_image_extensions) > 0 ? 1 : 0
 
   talos_version = var.talos_version
-  filters = {
+  exact_filters = {
     names = local.talos_metal_image_extensions
   }
 }
